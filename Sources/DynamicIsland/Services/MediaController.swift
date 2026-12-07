@@ -35,6 +35,7 @@ final class MediaController {
     private var selectedPlayer: Player?
     private var authorizedPlayers: Set<Player> = []
     @ObservationIgnored private var snapshots: [Player: TrackSnapshot] = [:]
+    @ObservationIgnored private var sourcePolicy = MediaSourcePolicy()
     @ObservationIgnored private var operation: Task<Void, Never>?
     @ObservationIgnored private var scheduledRefresh: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
@@ -99,7 +100,7 @@ final class MediaController {
     /// Only this explicit action may request the one-time Automation grant.
     func requestAccess() {
         guard enabled, !isStopped, !isBusy else { return }
-        if systemMedia.isAvailable { return }
+        if usingSystemMedia { return }
         let running = Player.allCases.filter { $0.isRunning }
         guard !running.isEmpty else {
             error = "Open Apple Music or Spotify, then allow controls. New tracks appear automatically."
@@ -116,6 +117,7 @@ final class MediaController {
         authorizedPlayers.removeAll()
         needsAuthorization = false
         snapshots.removeAll()
+        sourcePolicy.systemDidUpdate()
         clear()
     }
 
@@ -126,6 +128,9 @@ final class MediaController {
         if systemMedia.isAvailable {
             selectTrack()
             updateAuthorizationState()
+            if !usingSystemMedia, let selectedPlayer {
+                refreshPlayers([selectedPlayer], allowPrompt: false)
+            }
             return
         }
         let running = Player.allCases.filter { $0.isRunning }
@@ -182,7 +187,10 @@ final class MediaController {
                 do {
                     let output = try await ScriptJob.execute(player.snapshotScript)
                     guard !Task.isCancelled else { return }
-                    snapshots[player] = try JSONDecoder().decode(TrackSnapshot.self, from: Data(output.utf8))
+                    let snapshot = try JSONDecoder().decode(TrackSnapshot.self, from: Data(output.utf8))
+                    // A read started before a system update cannot repopulate
+                    // its cleared state. Fresh notifications own this fallback.
+                    if !systemMedia.isAvailable { snapshots[player] = snapshot }
                     authorizedPlayers.insert(player)
                 } catch is CancellationError { return }
                 catch {
@@ -223,7 +231,8 @@ final class MediaController {
             guard !Task.isCancelled else { return }
             let output = try await ScriptJob.execute(player.snapshotScript)
             guard !Task.isCancelled else { return }
-            snapshots[player] = try JSONDecoder().decode(TrackSnapshot.self, from: Data(output.utf8))
+            let snapshot = try JSONDecoder().decode(TrackSnapshot.self, from: Data(output.utf8))
+            if !systemMedia.isAvailable { snapshots[player] = snapshot }
             selectTrack(preferred: player)
         }
     }
@@ -264,13 +273,17 @@ final class MediaController {
     private func receive(_ notification: NotificationSnapshot, from player: Player) {
         guard enabled, !isStopped, player.isRunning else { return }
         snapshots[player] = TrackSnapshot(title: notification.title, artist: notification.artist, playing: notification.playing)
+        sourcePolicy.directDidUpdate(bundleID: player.rawValue, playing: notification.playing, hasTitle: !notification.title.isEmpty)
         error = nil
         selectTrack(preferred: notification.playing ? player : nil)
         updateAuthorizationState()
+        if !usingSystemMedia, selectedPlayer != nil, !authorizedPlayers.contains(player) { scheduleRefresh() }
     }
 
     private func selectTrack(preferred: Player? = nil) {
-        if systemMedia.isAvailable {
+        let choice = sourcePolicy.choice(systemAvailable: systemMedia.isAvailable, hasSystemTrack: systemMedia.snapshot != nil)
+        if choice == .none { clear(); return }
+        if choice == .system {
             guard let snapshot = systemMedia.snapshot else { clear(); return }
             usingSystemMedia = true
             selectedPlayer = nil
@@ -287,7 +300,9 @@ final class MediaController {
         sourceBundleIdentifier = nil
         artwork = nil
         let running = Player.allCases.filter { $0.isRunning }
-        snapshots = snapshots.filter { running.contains($0.key) }
+        snapshots = snapshots.filter { player, snapshot in
+            running.contains(player) && (!systemMedia.isAvailable || (snapshot.playing && sourcePolicy.isFreshPlayingPlayer(player.rawValue)))
+        }
         authorizedPlayers = authorizedPlayers.filter { running.contains($0) }
         let selected = preferred.flatMap { snapshots[$0]?.title.isEmpty == false ? $0 : nil }
             ?? running.first { snapshots[$0]?.playing == true }
@@ -303,7 +318,7 @@ final class MediaController {
     }
 
     private func updateAuthorizationState() {
-        if systemMedia.isAvailable {
+        if systemMedia.isAvailable && (usingSystemMedia || selectedPlayer == nil) {
             needsAuthorization = false
             return
         }
@@ -335,6 +350,7 @@ final class MediaController {
     private func receiveSystemUpdate() {
         guard enabled, !isStopped else { return }
         snapshots.removeAll()
+        sourcePolicy.systemDidUpdate()
         selectTrack()
         updateAuthorizationState()
         if systemMedia.isAvailable { error = nil }

@@ -73,13 +73,13 @@ Everything runs on the Mac. [IslandCore](Sources/IslandCore) contains the indepe
 
 | Check | Observed result |
 | --- | --- |
-| Automated behavior | **30 Swift test functions across 7 suites passed**, including parameterized duration, formatting, and dismissal cases. |
+| Automated behavior | **35 Swift test functions across 8 suites passed**, including parameterized duration, formatting, and dismissal cases. |
 | Timer coverage | Deadline expiry, completion once, pause/resume, reset, invalid transitions, clock rollback, and bounded input. |
 | Shelf coverage | Remote/missing-file rejection, path normalization, duplicate removal, capacity, and removing items to make room. |
 | Display coverage | Notch spacing and placement on an external screen with a negative origin. |
 | Release packaging | The release executable built, the `.app` bundle was assembled, and its ad-hoc signature passed verification. |
 | Overlay regressions | Off persists and blocks hover/alerts; idle activity stays hidden; banners expire without expanding or taking focus. |
-| Media snapshots | Browser source attribution, supported controls, paused/ended state, optional artwork, malformed events, and oversized artwork. |
+| Media snapshots | Browser source attribution, supported controls, paused/ended state, optional artwork, malformed events, oversized artwork, and fresh versus stale desktop fallback. |
 | Manual interface checks (0.1) | Started, paused, resumed, and reset a timer; added and cleared a repository file; opened via keyboard shortcut and dismissed with Escape. |
 | App startup (0.1) | The bundled app's smoke launch exited with status **0**. |
 | Service probes | Read the Mac's actual audio output; exercised scripting success, error, cancellation, and timeout recovery. The new media helper returned a valid idle snapshot and shut down cleanly. |

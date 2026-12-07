@@ -16,6 +16,11 @@ let package = Package(
                 .enableUpcomingFeature("InferIsolatedConformances")
             ]
         ),
-        .testTarget(name: "IslandCoreTests", dependencies: ["IslandCore"])
+        .testTarget(name: "IslandCoreTests", dependencies: ["IslandCore"]),
+        .testTarget(
+            name: "DynamicIslandTests",
+            dependencies: ["DynamicIsland"],
+            swiftSettings: [.defaultIsolation(MainActor.self)]
+        )
     ]
 )

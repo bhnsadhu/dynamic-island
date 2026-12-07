@@ -19,17 +19,22 @@ final class AudioMonitor {
     @ObservationIgnored private var outputDevice = AudioObjectID(kAudioObjectUnknown)
     @ObservationIgnored private var inputDevice = AudioObjectID(kAudioObjectUnknown)
     @ObservationIgnored private var audioProcesses: [AudioObjectID] = []
-    @ObservationIgnored private var listeners: [Listener] = []
+    @ObservationIgnored private var systemListeners: [Listener] = []
+    @ObservationIgnored private var outputListeners: [Listener] = []
+    @ObservationIgnored private var processListeners: [AudioObjectID: [Listener]] = [:]
     @ObservationIgnored private var volumeElements: [AudioObjectPropertyElement] = []
     @ObservationIgnored private var restoredVolume: Double = 0.5
     @ObservationIgnored private var isStopped = false
 
     init() {
-        rebuildListeners(notify: false)
+        installSystemListeners()
+        refreshOutputDevice(notify: false)
+        refreshDefaultInput()
+        refreshProcessList()
     }
 
     func setVolume(_ value: Double) {
-        guard value.isFinite, canSetVolume else { return }
+        guard !isStopped, value.isFinite, canSetVolume else { return }
         var scalar = Float32(min(1, max(0, value)))
         for element in volumeElements {
             var address = Self.address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: element)
@@ -40,6 +45,7 @@ final class AudioMonitor {
     }
 
     func toggleMute() {
+        guard !isStopped else { return }
         var address = Self.address(kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput)
         if isSettable(outputDevice, address: &address) {
             setHardwareMute(!isMuted)
@@ -55,48 +61,82 @@ final class AudioMonitor {
     }
 
     func stop() {
+        guard !isStopped else { return }
         isStopped = true
-        removeListeners()
+        removeListeners(systemListeners)
+        removeListeners(outputListeners)
+        processListeners.values.forEach(removeListeners)
+        systemListeners.removeAll()
+        outputListeners.removeAll()
+        processListeners.removeAll()
         onChange = nil
         onMicrophoneChange = nil
     }
 
-    private func rebuildListeners(notify: Bool = true) {
-        guard !isStopped else { return }
-        removeListeners()
+    private func installSystemListeners() {
         let system = AudioObjectID(kAudioObjectSystemObject)
-        outputDevice = integer(system, selector: kAudioHardwarePropertyDefaultOutputDevice) ?? AudioObjectID(kAudioObjectUnknown)
-        inputDevice = integer(system, selector: kAudioHardwarePropertyDefaultInputDevice) ?? AudioObjectID(kAudioObjectUnknown)
-        observe(system, address: Self.address(kAudioHardwarePropertyDefaultOutputDevice)) { [weak self] in
-            self?.rebuildListeners()
-        }
-        observe(system, address: Self.address(kAudioHardwarePropertyDefaultInputDevice)) { [weak self] in
-            self?.rebuildListeners()
-        }
+        systemListeners = [
+            observe(system, address: Self.address(kAudioHardwarePropertyDefaultOutputDevice)) { [weak self] in
+                self?.refreshOutputDevice(notify: true)
+            },
+            observe(system, address: Self.address(kAudioHardwarePropertyDefaultInputDevice)) { [weak self] in
+                self?.refreshDefaultInput()
+            }
+        ].compactMap { $0 }
         var processAddress = Self.address(kAudioHardwarePropertyProcessObjectList)
         supportsInputActivity = AudioObjectHasProperty(system, &processAddress)
-        audioProcesses = objects(system, address: processAddress)
-        if supportsInputActivity {
-            observe(system, address: processAddress) { [weak self] in self?.rebuildListeners() }
-            for process in audioProcesses {
-                observe(process, address: Self.address(kAudioProcessPropertyIsRunningInput)) { [weak self] in self?.readInput() }
-                observe(process, address: Self.address(kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput)) { [weak self] in self?.readInput() }
-            }
+        if supportsInputActivity,
+           let listener = observe(system, address: processAddress, action: { [weak self] in self?.refreshProcessList() }) {
+            systemListeners.append(listener)
         }
+    }
+
+    private func refreshOutputDevice(notify: Bool) {
+        guard !isStopped else { return }
+        let device = integer(AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDefaultOutputDevice)
+            ?? AudioObjectID(kAudioObjectUnknown)
+        // Registering listeners can itself deliver device notifications. Only a
+        // changed identity warrants replacing device observers.
+        guard device != outputDevice else { return }
+        removeListeners(outputListeners)
+        outputListeners.removeAll()
+        outputDevice = device
         if outputDevice != kAudioObjectUnknown {
-            for element: AudioObjectPropertyElement in [0, 1, 2] {
-                observe(outputDevice, address: Self.address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: element)) { [weak self] in
-                    self?.readOutput(notify: true)
-                }
-            }
-            observe(outputDevice, address: Self.address(kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput)) { [weak self] in
-                self?.readOutput(notify: true)
-            }
-            observe(outputDevice, address: Self.address(kAudioObjectPropertyName)) { [weak self] in
-                self?.readOutput(notify: true)
+            let addresses = [0, 1, 2].map { element in
+                Self.address(kAudioDevicePropertyVolumeScalar, scope: kAudioDevicePropertyScopeOutput, element: AudioObjectPropertyElement(element))
+            } + [Self.address(kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeOutput), Self.address(kAudioObjectPropertyName)]
+            outputListeners = addresses.compactMap { address in
+                observe(outputDevice, address: address) { [weak self] in self?.readOutput(notify: true) }
             }
         }
         readOutput(notify: notify)
+    }
+
+    private func refreshDefaultInput() {
+        guard !isStopped else { return }
+        let device = integer(AudioObjectID(kAudioObjectSystemObject), selector: kAudioHardwarePropertyDefaultInputDevice)
+            ?? AudioObjectID(kAudioObjectUnknown)
+        guard device != inputDevice else { return }
+        inputDevice = device
+        readInput()
+    }
+
+    private func refreshProcessList() {
+        guard !isStopped, supportsInputActivity else { return }
+        let processes = objects(AudioObjectID(kAudioObjectSystemObject), address: Self.address(kAudioHardwarePropertyProcessObjectList)).sorted()
+        guard processes != audioProcesses else { return }
+        let previous = Set(audioProcesses)
+        let current = Set(processes)
+        audioProcesses = processes
+        for process in previous.subtracting(current) {
+            removeListeners(processListeners.removeValue(forKey: process) ?? [])
+        }
+        for process in current.subtracting(previous) {
+            processListeners[process] = [
+                observe(process, address: Self.address(kAudioProcessPropertyIsRunningInput)) { [weak self] in self?.readInput() },
+                observe(process, address: Self.address(kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeInput)) { [weak self] in self?.readInput() }
+            ].compactMap { $0 }
+        }
         readInput()
     }
 
@@ -186,21 +226,20 @@ final class AudioMonitor {
         return AudioObjectIsPropertySettable(device, &address, &settable) == noErr && settable.boolValue
     }
 
-    private func observe(_ object: AudioObjectID, address: AudioObjectPropertyAddress, action: @escaping @MainActor () -> Void) {
+    private func observe(_ object: AudioObjectID, address: AudioObjectPropertyAddress, action: @escaping @MainActor () -> Void) -> Listener? {
         var address = address
-        guard AudioObjectHasProperty(object, &address) else { return }
+        guard AudioObjectHasProperty(object, &address) else { return nil }
         let block: AudioObjectPropertyListenerBlock = { _, _ in
             Task { @MainActor in action() }
         }
-        guard AudioObjectAddPropertyListenerBlock(object, &address, .main, block) == noErr else { return }
-        listeners.append(Listener(object: object, address: address, block: block))
+        guard AudioObjectAddPropertyListenerBlock(object, &address, .main, block) == noErr else { return nil }
+        return Listener(object: object, address: address, block: block)
     }
 
-    private func removeListeners() {
+    private func removeListeners(_ listeners: [Listener]) {
         for var listener in listeners {
             AudioObjectRemovePropertyListenerBlock(listener.object, &listener.address, .main, listener.block)
         }
-        listeners.removeAll()
     }
 
     private static func address(_ selector: AudioObjectPropertySelector, scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> AudioObjectPropertyAddress {

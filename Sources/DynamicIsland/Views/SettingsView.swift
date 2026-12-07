@@ -70,8 +70,8 @@ struct SettingsView: View {
                 Section {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Apple Music & Spotify")
-                            Text("Picks up playback automatically. Allow controls once if macOS asks.")
+                            Text("Browser, Music & Spotify")
+                            Text("Automatically follows the active player. Desktop fallback may need access.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -82,8 +82,11 @@ struct SettingsView: View {
                             if model.media.enabled { model.media.disable() } else { model.media.enable() }
                         }
                     }
-                    if let error = model.media.error { Text(error).font(.caption).foregroundStyle(.secondary) }
-                } header: { Text("Music access") }
+                    if let error = model.media.error ?? model.media.systemMediaError {
+                        Text(error).font(.caption).foregroundStyle(.secondary)
+                        Button("Retry Now Playing") { model.media.refreshFromUser() }
+                    }
+                } header: { Text("Now Playing") }
                 Section {
                     LabeledContent("Open or close the island", value: shortcutAvailable ? "⌃ ⌥ Space" : "Use the menu bar icon")
                     LabeledContent("Collapse", value: "Escape or click outside")
@@ -93,7 +96,7 @@ struct SettingsView: View {
             }
             .formStyle(.grouped)
             HStack {
-                Text("Dynamic Island 0.1.0 · macOS 14+")
+                Text("Dynamic Island 0.2.0 · macOS 14+")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("Open island") { model.showIsland?() }

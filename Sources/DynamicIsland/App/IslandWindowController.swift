@@ -122,9 +122,13 @@ final class IslandWindowController {
             panel.ignoresMouseEvents = true
             return
         }
-        let size = CGSize(width: model.presentationWidth, height: model.presentationHeight)
-        let inside = geometry.frame(size: size).contains(NSEvent.mouseLocation)
-        panel.ignoresMouseEvents = !inside || !model.isPresented
+        let size = model.isPresented ? model.renderedSize : geometry.compactSize
+        let frame = geometry.frame(size: size)
+        let pointer = NSEvent.mouseLocation
+        let inside = frame.contains(pointer)
+        let localPointer = CGPoint(x: pointer.x - frame.minX, y: frame.maxY - pointer.y)
+        let hitsShape = model.islandShape.path(in: CGRect(origin: .zero, size: size)).contains(localPointer)
+        panel.ignoresMouseEvents = !model.isPresented || !hitsShape
         model.setHover(inside)
     }
 

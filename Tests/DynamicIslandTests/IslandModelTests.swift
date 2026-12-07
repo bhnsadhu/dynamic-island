@@ -53,6 +53,29 @@ struct IslandModelTests {
         #expect(focusRequests == 0)
     }
 
+    @Test(arguments: [false, true])
+    func leavingDuringAlertCollapsesOnlyUnpinnedIsland(pinned: Bool) async throws {
+        let suiteName = "DynamicIslandTests.AlertDismissal.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let model = IslandModel(preferences: Preferences(defaults: defaults))
+        defer {
+            stop(model)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+
+        model.setHover(true)
+        model.expand()
+        model.isPinned = pinned
+        model.showToast(IslandToast(title: "Power connected", subtitle: "Charging", symbol: "bolt.fill"))
+        model.setHover(false)
+        #expect(model.isExpanded)
+
+        try await Task.sleep(for: .milliseconds(3_300))
+
+        #expect(model.toast == nil)
+        #expect(model.isExpanded == pinned)
+    }
+
     private func stop(_ model: IslandModel) {
         model.collapse()
         model.timer.reset()

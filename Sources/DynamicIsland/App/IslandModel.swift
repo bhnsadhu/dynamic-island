@@ -38,6 +38,7 @@ final class IslandModel {
     @ObservationIgnored private var hoverTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var hovering = false
+    @ObservationIgnored var renderedSize = CGSize(width: 232, height: 36)
 
     init(preferences: Preferences = Preferences()) {
         self.preferences = preferences
@@ -55,6 +56,15 @@ final class IslandModel {
     }
     var presentationHeight: CGFloat {
         isExpanded ? 330 : toast != nil ? max(compactHeight, 38) + 72 : compactHeight
+    }
+    var islandShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: topInset > 0 ? 6 : 22,
+            bottomLeadingRadius: isExpanded ? 28 : 18,
+            bottomTrailingRadius: isExpanded ? 28 : 18,
+            topTrailingRadius: topInset > 0 ? 6 : 22,
+            style: .continuous
+        )
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -124,6 +134,7 @@ final class IslandModel {
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled, let self else { return }
             toast = nil
+            if isExpanded, !hovering, !isPinned { collapse() }
             onLayoutChange?()
         }
     }

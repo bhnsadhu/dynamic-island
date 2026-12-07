@@ -2,8 +2,8 @@ import AppKit
 import CoreServices
 import Observation
 
-/// Player notifications supply changes automatically. Startup reads use existing
-/// Automation authorization; only requestAccess() can request a new grant.
+/// The system stream covers browser and native playback. Direct Music/Spotify
+/// connections remain available when the system adapter cannot run.
 @MainActor @Observable
 final class MediaController {
     private(set) var enabled: Bool
@@ -13,13 +13,23 @@ final class MediaController {
     private(set) var sourceName = "Music"
     private(set) var isBusy = false
     private(set) var needsAuthorization = false
+    private(set) var artwork: NSImage?
     var error: String?
 
     var hasTrack: Bool { !trackTitle.isEmpty }
+    var systemMediaError: String? { systemMedia.failure }
     var canControl: Bool {
-        enabled && selectedPlayer.map { authorizedPlayers.contains($0) } == true && !isBusy
+        guard enabled, !isBusy else { return false }
+        if usingSystemMedia {
+            return systemMedia.isAvailable && systemMedia.snapshot != nil
+        }
+        return selectedPlayer.map { authorizedPlayers.contains($0) } == true
     }
 
+    private let systemMedia = SystemMediaController()
+    private var usingSystemMedia = false
+    private var sourceBundleIdentifier: String?
+    @ObservationIgnored private var sourceNames: [String: String] = [:]
     @ObservationIgnored private let defaults: UserDefaults
     private var trackTitle = ""
     private var selectedPlayer: Player?
@@ -65,19 +75,31 @@ final class MediaController {
             Task { @MainActor [weak self] in self?.refresh() }
         }
         workspaceObservers.append(activation)
+        systemMedia.onChange = { [weak self] in self?.receiveSystemUpdate() }
+        if enabled { systemMedia.start() }
         refresh()
     }
 
-    /// Explicit interaction permits the system's one-time Automation prompt.
+    /// Re-enables automatic monitoring without prompting for player permissions.
     func enable() {
         guard !isStopped else { return }
         enabled = true
         defaults.set(true, forKey: "musicIntegrationEnabled")
-        requestAccess()
+        systemMedia.start()
+        refresh()
     }
 
+    /// An explicit refresh may retry an adapter that previously failed.
+    func refreshFromUser() {
+        guard enabled, !isStopped else { return }
+        systemMedia.start()
+        refresh()
+    }
+
+    /// Only this explicit action may request the one-time Automation grant.
     func requestAccess() {
         guard enabled, !isStopped, !isBusy else { return }
+        if systemMedia.isAvailable { return }
         let running = Player.allCases.filter { $0.isRunning }
         guard !running.isEmpty else {
             error = "Open Apple Music or Spotify, then allow controls. New tracks appear automatically."
@@ -90,6 +112,7 @@ final class MediaController {
         enabled = false
         defaults.set(false, forKey: "musicIntegrationEnabled")
         cancelOperation()
+        systemMedia.stop()
         authorizedPlayers.removeAll()
         needsAuthorization = false
         snapshots.removeAll()
@@ -100,6 +123,11 @@ final class MediaController {
     func refresh() {
         guard enabled, !isStopped else { return }
         guard !isBusy else { refreshPending = true; return }
+        if systemMedia.isAvailable {
+            selectTrack()
+            updateAuthorizationState()
+            return
+        }
         let running = Player.allCases.filter { $0.isRunning }
         guard !running.isEmpty else {
             authorizedPlayers.removeAll()
@@ -116,6 +144,11 @@ final class MediaController {
     func next() { command("nextTrack") }
 
     func openPlayer() {
+        if usingSystemMedia, let sourceBundleIdentifier,
+           let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: sourceBundleIdentifier) {
+            NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
+            return
+        }
         let player = selectedPlayer ?? (Player.spotify.isRunning ? .spotify : .music)
         guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: player.rawValue) else {
             error = "Install Music or Spotify to use playback controls."
@@ -127,6 +160,7 @@ final class MediaController {
     func stop() {
         isStopped = true
         cancelOperation()
+        systemMedia.stop()
         distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
         workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         distributedObservers.removeAll()
@@ -168,7 +202,21 @@ final class MediaController {
     }
 
     private func command(_ command: String) {
-        guard canControl, let player = selectedPlayer, player.isRunning else { return }
+        guard canControl else { return }
+        if usingSystemMedia {
+            let identifier = switch command {
+            case "previousTrack": 5
+            case "nextTrack": 4
+            default: systemMedia.snapshot?.supports(2) == true ? 2 : (isPlaying ? 1 : 0)
+            }
+            guard systemMedia.snapshot?.supports(identifier) == true else {
+                error = "This player does not support that control."
+                return
+            }
+            run { [weak self] in try await self?.systemMedia.send(identifier) }
+            return
+        }
+        guard let player = selectedPlayer, player.isRunning else { return }
         run { [weak self] in
             guard let self else { return }
             _ = try await ScriptJob.execute("const app = Application('\(player.rawValue)'); if (app.running()) app.\(command)();")
@@ -190,7 +238,7 @@ final class MediaController {
             catch is CancellationError { }
             catch {
                 guard let self, generation == currentGeneration else { return }
-                self.error = (error as? ScriptJob.Failure)?.message ?? "Could not read the player. Try refreshing."
+                self.error = (error as? ScriptJob.Failure)?.message ?? (error as? LocalizedError)?.errorDescription ?? "Could not read the player. Try refreshing."
             }
             guard let self, generation == currentGeneration else { return }
             isBusy = false
@@ -222,6 +270,22 @@ final class MediaController {
     }
 
     private func selectTrack(preferred: Player? = nil) {
+        if systemMedia.isAvailable {
+            guard let snapshot = systemMedia.snapshot else { clear(); return }
+            usingSystemMedia = true
+            selectedPlayer = nil
+            sourceBundleIdentifier = snapshot.bundleIdentifier
+            trackTitle = snapshot.title
+            title = snapshot.title
+            artist = snapshot.artist.isEmpty ? sourceName(for: snapshot.bundleIdentifier) : snapshot.artist
+            isPlaying = snapshot.playing
+            sourceName = sourceName(for: snapshot.bundleIdentifier)
+            artwork = systemMedia.artwork
+            return
+        }
+        usingSystemMedia = false
+        sourceBundleIdentifier = nil
+        artwork = nil
         let running = Player.allCases.filter { $0.isRunning }
         snapshots = snapshots.filter { running.contains($0.key) }
         authorizedPlayers = authorizedPlayers.filter { running.contains($0) }
@@ -239,6 +303,10 @@ final class MediaController {
     }
 
     private func updateAuthorizationState() {
+        if systemMedia.isAvailable {
+            needsAuthorization = false
+            return
+        }
         let running = Player.allCases.filter { $0.isRunning }
         if let selectedPlayer {
             needsAuthorization = enabled && !authorizedPlayers.contains(selectedPlayer)
@@ -264,7 +332,31 @@ final class MediaController {
         }
     }
 
+    private func receiveSystemUpdate() {
+        guard enabled, !isStopped else { return }
+        snapshots.removeAll()
+        selectTrack()
+        updateAuthorizationState()
+        if systemMedia.isAvailable { error = nil }
+        else { refresh() }
+    }
+
+    private func sourceName(for bundleID: String) -> String {
+        if let cached = sourceNames[bundleID] { return cached }
+        let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+        let bundle = url.flatMap(Bundle.init(url:))
+        let name = (bundle?.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String)
+            ?? (bundle?.object(forInfoDictionaryKey: "CFBundleName") as? String)
+            ?? url?.deletingPathExtension().lastPathComponent
+            ?? "Now Playing"
+        sourceNames[bundleID] = name
+        return name
+    }
+
     private func clear() {
+        usingSystemMedia = false
+        sourceBundleIdentifier = nil
+        artwork = nil
         selectedPlayer = nil
         trackTitle = ""
         title = "Nothing playing"

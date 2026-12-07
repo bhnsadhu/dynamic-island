@@ -57,6 +57,10 @@ struct IslandView: View {
         .allowsHitTesting(model.isPresented)
         .accessibilityHidden(!model.isPresented)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: model.isPresented)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            model.renderedSize = size
+            model.onLayoutChange?()
+        }
         .dropDestination(for: URL.self) { urls, _ in
             model.expand()
             model.selectedTab = .shelf
@@ -73,13 +77,7 @@ struct IslandView: View {
     }
 
     private var islandShape: UnevenRoundedRectangle {
-        UnevenRoundedRectangle(
-            topLeadingRadius: model.topInset > 0 ? 6 : 22,
-            bottomLeadingRadius: model.isExpanded ? 28 : 18,
-            bottomTrailingRadius: model.isExpanded ? 28 : 18,
-            topTrailingRadius: model.topInset > 0 ? 6 : 22,
-            style: .continuous
-        )
+        model.islandShape
     }
 
     private var header: some View {
@@ -124,9 +122,7 @@ struct IslandView: View {
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(model.timer.isComplete ? Color.green : accent)
         } else if model.media.isPlaying {
-            Image(systemName: model.media.isPlaying ? "waveform" : "pause.fill")
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundStyle(.mint)
+            mediaArtwork(size: 20)
         } else if model.audio.isMicrophoneInUse {
             Image(systemName: "mic.fill").foregroundStyle(.orange)
         } else {
@@ -245,15 +241,7 @@ struct IslandView: View {
         if model.media.hasTrack {
             VStack(spacing: 16) {
                 HStack(spacing: 14) {
-                    RoundedRectangle(cornerRadius: 14)
-                        .fill(Color.white.opacity(0.1))
-                        .frame(width: 64, height: 64)
-                        .overlay {
-                            Image(systemName: "music.note")
-                                .font(.system(size: 27, weight: .medium))
-                                .foregroundStyle(.mint)
-                        }
-                        .accessibilityHidden(true)
+                    mediaArtwork(size: 64)
                     VStack(alignment: .leading, spacing: 5) {
                         Text(model.media.title)
                             .font(.system(size: 16, weight: .semibold))
@@ -311,14 +299,14 @@ struct IslandView: View {
                     .accessibilityHidden(true)
                 Text(model.media.needsAuthorization ? "Connect your music once" : "Your music, within reach")
                     .font(.system(size: 16, weight: .semibold))
-                Text(model.media.error ?? (model.media.needsAuthorization ? "Allow access to pick up what’s already playing." : "Play in Apple Music or Spotify. It appears here automatically."))
+                Text(model.media.error ?? model.media.systemMediaError ?? (model.media.needsAuthorization ? "Allow access to pick up what’s already playing." : "Play in your browser, Music, or Spotify. It appears here automatically."))
                     .font(.system(size: 12))
                     .foregroundStyle(.white.opacity(0.6))
                     .multilineTextAlignment(.center)
                     .lineLimit(3)
                 Button(model.media.needsAuthorization ? "Allow music access" : model.media.enabled ? "Refresh players" : "Enable music") {
                     if model.media.needsAuthorization { model.media.requestAccess() }
-                    else if model.media.enabled { model.media.refresh() }
+                    else if model.media.enabled { model.media.refreshFromUser() }
                     else { model.media.enable() }
                 }
                 .buttonStyle(IslandPillButtonStyle(tint: .white))
@@ -331,6 +319,26 @@ struct IslandView: View {
             }
             .padding(.horizontal, 10)
         }
+    }
+
+    private func mediaArtwork(size: CGFloat) -> some View {
+        Group {
+            if let artwork = model.media.artwork {
+                Image(nsImage: artwork)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Color.white.opacity(0.1)
+                    .overlay {
+                        Image(systemName: "music.note")
+                            .font(.system(size: size * 0.42, weight: .medium))
+                            .foregroundStyle(.mint)
+                    }
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size < 30 ? 5 : 14))
+        .accessibilityHidden(true)
     }
 
     private var timerContent: some View {

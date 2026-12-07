@@ -125,10 +125,6 @@ struct IslandView: View {
             mediaArtwork(size: 20)
         } else if model.audio.isMicrophoneInUse {
             Image(systemName: "mic.fill").foregroundStyle(.orange)
-        } else {
-            Image(systemName: "circle.hexagongrid.fill")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.white.opacity(0.75))
         }
     }
 

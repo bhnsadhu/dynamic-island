@@ -29,18 +29,52 @@ final class IslandModel {
     let media = MediaController()
     let audio = AudioMonitor()
     let recorder = VoiceRecorder()
-    let preferences = Preferences()
+    let preferences: Preferences
     var openSettings: (() -> Void)?
     var showIsland: (() -> Void)?
     var onLayoutChange: (() -> Void)?
     var onExpand: (() -> Void)?
+    var onVisibilityChange: (() -> Void)?
     @ObservationIgnored private var hoverTask: Task<Void, Never>?
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var hovering = false
-    @ObservationIgnored private var toastOpenedIsland = false
+
+    init(preferences: Preferences = Preferences()) {
+        self.preferences = preferences
+    }
+
+    var isEnabled: Bool { preferences.islandEnabled }
+
+    var hasActivity: Bool {
+        timer.isActive || recorder.isActive || media.isPlaying || audio.isMicrophoneInUse
+    }
+
+    var isPresented: Bool { isEnabled && (isExpanded || hasActivity || toast != nil) }
+    var presentationWidth: CGFloat {
+        isExpanded ? 440 : toast != nil ? max(compactWidth, 360) : compactWidth
+    }
+    var presentationHeight: CGFloat {
+        isExpanded ? 330 : toast != nil ? max(compactHeight, 38) + 72 : compactHeight
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard enabled != isEnabled else { return }
+        preferences.islandEnabled = enabled
+        hovering = false
+        if !enabled { collapse() }
+        onVisibilityChange?()
+    }
+
+    func toggleEnabled() { setEnabled(!isEnabled) }
 
     func expand(takeFocus: Bool = false) {
+        guard isEnabled else { return }
         hoverTask?.cancel()
+        if !isExpanded {
+            if recorder.isActive { selectedTab = .recording }
+            else if timer.isActive { selectedTab = .timer }
+            else if media.hasTrack { selectedTab = .media }
+        }
         isExpanded = true
         onLayoutChange?()
         if takeFocus { onExpand?() }
@@ -60,6 +94,7 @@ final class IslandModel {
     }
 
     func setHover(_ inside: Bool) {
+        guard isEnabled else { return }
         guard hovering != inside else { return }
         hovering = inside
         hoverTask?.cancel()
@@ -81,30 +116,32 @@ final class IslandModel {
     }
 
     func showToast(_ value: IslandToast) {
-        guard preferences.showActivityAlerts else { return }
+        guard isEnabled, preferences.showActivityAlerts else { return }
         toastTask?.cancel()
-        if toast == nil { toastOpenedIsland = !isExpanded }
         toast = value
-        expand()
+        onLayoutChange?()
         toastTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(3))
             guard !Task.isCancelled, let self else { return }
             toast = nil
-            if toastOpenedIsland, !hovering, !isPinned { collapse() }
+            onLayoutChange?()
         }
     }
 }
 
 @Observable
 final class Preferences {
+    var islandEnabled: Bool { didSet { save() } }
     var expandOnHover: Bool { didSet { save() } }
     var showActivityAlerts: Bool { didSet { save() } }
     var playTimerSound: Bool { didSet { save() } }
     var displayID: String { didSet { save(); onDisplayChange?() } }
     var onDisplayChange: (() -> Void)?
+    @ObservationIgnored private let defaults: UserDefaults
 
-    init() {
-        let defaults = UserDefaults.standard
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        islandEnabled = defaults.object(forKey: "islandEnabled") as? Bool ?? true
         expandOnHover = defaults.object(forKey: "expandOnHover") as? Bool ?? true
         showActivityAlerts = defaults.object(forKey: "showActivityAlerts") as? Bool ?? true
         playTimerSound = defaults.object(forKey: "playTimerSound") as? Bool ?? true
@@ -112,7 +149,7 @@ final class Preferences {
     }
 
     private func save() {
-        let defaults = UserDefaults.standard
+        defaults.set(islandEnabled, forKey: "islandEnabled")
         defaults.set(expandOnHover, forKey: "expandOnHover")
         defaults.set(showActivityAlerts, forKey: "showActivityAlerts")
         defaults.set(playTimerSound, forKey: "playTimerSound")

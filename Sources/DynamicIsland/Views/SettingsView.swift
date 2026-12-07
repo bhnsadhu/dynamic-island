@@ -21,12 +21,36 @@ struct SettingsView: View {
                     }
                 }
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("A little more from your Mac.").font(.system(size: 21, weight: .semibold))
-                    Text("Music, focus, files, and recording. Right at the top.")
+                    Text("Dynamic Island").font(.system(size: 24, weight: .semibold))
+                    Text("There when you need it.")
                         .font(.system(size: 12)).foregroundStyle(.secondary)
                 }
             }
             .padding(24)
+            HStack(spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Label(model.isEnabled ? "Island is on" : "Island is off", systemImage: model.isEnabled ? "circle.fill" : "circle")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(model.isEnabled ? Color.green : Color.secondary)
+                    Text(model.isEnabled ? "Appears on hover or during an activity." : "Hidden until you turn it on again.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    model.toggleEnabled()
+                } label: {
+                    Label(model.isEnabled ? "Turn off" : "Turn on", systemImage: "power")
+                        .font(.system(size: 13, weight: .semibold))
+                        .padding(.horizontal, 12).padding(.vertical, 10)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(model.isEnabled ? .gray : .orange)
+                .accessibilityLabel(model.isEnabled ? "Turn Dynamic Island off" : "Turn Dynamic Island on")
+                .help("Turning off hides the island. Existing timers and recordings continue.")
+            }
+            .padding(18)
+            .background(.quaternary, in: RoundedRectangle(cornerRadius: 16))
+            .padding(.horizontal, 24)
             Form {
                 Section {
                     Toggle("Expand on hover", isOn: $preferences.expandOnHover)
@@ -47,10 +71,13 @@ struct SettingsView: View {
                     HStack {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Apple Music & Spotify")
-                            Text("Enable playback controls, then allow access when macOS asks.")
+                            Text("Picks up playback automatically. Allow controls once if macOS asks.")
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
+                        if model.media.needsAuthorization {
+                            Button("Allow access") { model.media.requestAccess() }
+                        }
                         Button(model.media.enabled ? "Disable" : "Enable") {
                             if model.media.enabled { model.media.disable() } else { model.media.enable() }
                         }
@@ -71,10 +98,12 @@ struct SettingsView: View {
                 Spacer()
                 Button("Open island") { model.showIsland?() }
                     .buttonStyle(.borderedProminent).tint(.orange)
+                    .disabled(!model.isEnabled)
+                Button("Quit") { NSApp.terminate(nil) }
             }
             .padding(.horizontal, 24).padding(.vertical, 16)
         }
-        .frame(width: 520, height: 570)
+        .frame(width: 520, height: 670)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             launchAtLogin = SMAppService.mainApp.status == .enabled || SMAppService.mainApp.status == .requiresApproval
         }

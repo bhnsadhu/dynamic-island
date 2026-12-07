@@ -1,9 +1,10 @@
 import AppKit
+import Carbon
 import Observation
 import OSLog
 import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let model = IslandModel()
     private var island: IslandWindowController?
     private var statusItem: NSStatusItem?
@@ -14,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var lastLowBattery = false
     private var lastOutput = ""
     private var awaitingRecordingSave = false
+    private var powerMenuItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let argument = CommandLine.arguments.firstIndex(of: "--screenshots"),
@@ -43,8 +45,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in MainActor.assumeIsolated { self?.island?.position() } }
-        if !UserDefaults.standard.bool(forKey: "hasLaunched") {
-            UserDefaults.standard.set(true, forKey: "hasLaunched")
+        let launchEvent = NSAppleEventManager.shared().currentAppleEvent
+        let launchedAtLogin = launchEvent?.eventID == kAEOpenApplication
+            && launchEvent?.paramDescriptor(forKeyword: keyAEPropData)?.enumCodeValue == keyAELaunchedAsLogInItem
+        if !launchedAtLogin, !CommandLine.arguments.contains("--smoke-test") {
             showSettings()
         }
         if CommandLine.arguments.contains("--expanded") { island?.show() }
@@ -63,15 +67,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         status.button?.image = NSImage(systemSymbolName: "capsule.inset.filled", accessibilityDescription: "Dynamic Island")
         let menu = NSMenu()
+        menu.delegate = self
+        let powerItem = item(title: "", action: #selector(toggleVisibility))
+        powerMenuItem = powerItem
+        menu.addItem(powerItem)
+        updatePowerMenuItem()
+        menu.addItem(item(title: "Open controls…", action: #selector(showSettings), key: ","))
+        menu.addItem(.separator())
         menu.addItem(item(title: "Open Dynamic Island", action: #selector(openIsland)))
-        menu.addItem(item(title: "Show / Hide Island", action: #selector(toggleVisibility)))
         menu.addItem(.separator())
         menu.addItem(item(title: "Start 25-minute timer", action: #selector(startTimer)))
-        menu.addItem(item(title: "Settings…", action: #selector(showSettings), key: ","))
         menu.addItem(.separator())
         menu.addItem(item(title: "Quit Dynamic Island", action: #selector(quit), key: "q"))
         status.menu = menu
         statusItem = status
+    }
+
+    func menuWillOpen(_ menu: NSMenu) { updatePowerMenuItem() }
+
+    private func updatePowerMenuItem() {
+        powerMenuItem?.title = model.isEnabled ? "Turn Dynamic Island off" : "Turn Dynamic Island on"
+        powerMenuItem?.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showSettings()
+        return false
     }
 
     private func item(title: String, action: Selector, key: String = "") -> NSMenuItem {
@@ -84,7 +105,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.timer.onCompletion = { [weak self] in
             guard let self else { return }
             model.selectedTab = .timer
-            if island?.isVisible == true { model.expand() }
+            model.showToast(IslandToast(title: "Time’s up", subtitle: "Your focus session is complete.", symbol: "checkmark.circle.fill"))
             if model.preferences.playTimerSound { NSSound(named: "Glass")?.play() }
         }
         lastPluggedIn = model.battery.isPluggedIn
@@ -130,7 +151,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openIsland() { island?.show() }
-    @objc private func toggleVisibility() { island?.toggleVisibility() }
+    @objc private func toggleVisibility() {
+        island?.toggleVisibility()
+        updatePowerMenuItem()
+    }
     @objc private func startTimer() {
         model.timer.start(minutes: 25)
         model.selectedTab = .timer
@@ -140,7 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showSettings() {
         if settingsWindow == nil {
             let view = SettingsView(model: model, shortcutAvailable: shortcut?.isRegistered ?? false)
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 570),
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 670),
                 styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
             window.title = "Dynamic Island"
             window.contentView = NSHostingView(rootView: view)

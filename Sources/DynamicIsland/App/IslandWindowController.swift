@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 import IslandCore
 
@@ -15,8 +16,7 @@ final class IslandWindowController {
     private var globalMonitor: Any?
     private var screenObserver: NSObjectProtocol?
     private let hostingSize = CGSize(width: 500, height: 380)
-    private let expandedSize = CGSize(width: 440, height: 330)
-    var isVisible = true
+    var isVisible: Bool { model.isEnabled }
 
     init(model: IslandModel) {
         self.model = model
@@ -43,6 +43,7 @@ final class IslandWindowController {
             updateMouseInteraction()
         }
         model.onExpand = { [weak self] in self?.panel.makeKey() }
+        model.onVisibilityChange = { [weak self] in self?.applyVisibility() }
         model.preferences.onDisplayChange = { [weak self] in self?.position() }
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
@@ -71,6 +72,7 @@ final class IslandWindowController {
             return handled ? nil : event
         }
         position()
+        observePresentation()
     }
 
     func position() {
@@ -90,12 +92,19 @@ final class IslandWindowController {
     }
 
     func toggleVisibility() {
-        isVisible.toggle()
-        if isVisible { position() } else { model.collapse(); panel.orderOut(nil) }
+        model.toggleEnabled()
+    }
+
+    private func applyVisibility() {
+        if isVisible { position() }
+        else {
+            panel.ignoresMouseEvents = true
+            panel.orderOut(nil)
+        }
     }
 
     func show() {
-        isVisible = true
+        guard isVisible else { model.openSettings?(); return }
         position()
         model.expand(takeFocus: true)
     }
@@ -109,10 +118,28 @@ final class IslandWindowController {
     }
 
     private func updateMouseInteraction() {
-        guard let geometry else { return }
-        let inside = geometry.contains(NSEvent.mouseLocation, expanded: model.isExpanded, expandedSize: expandedSize)
-        panel.ignoresMouseEvents = !inside
+        guard isVisible, let geometry else {
+            panel.ignoresMouseEvents = true
+            return
+        }
+        let size = CGSize(width: model.presentationWidth, height: model.presentationHeight)
+        let inside = geometry.frame(size: size).contains(NSEvent.mouseLocation)
+        panel.ignoresMouseEvents = !inside || !model.isPresented
         model.setHover(inside)
+    }
+
+    private func observePresentation() {
+        withObservationTracking {
+            _ = model.isPresented
+            _ = model.presentationWidth
+            _ = model.presentationHeight
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                updateMouseInteraction()
+                observePresentation()
+            }
+        }
     }
 
     static func identifier(_ screen: NSScreen) -> String {

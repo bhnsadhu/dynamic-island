@@ -10,8 +10,8 @@ struct IslandView: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var isDropTarget = false
 
-    private var width: CGFloat { model.isExpanded ? Self.expandedWidth : model.compactWidth }
-    private var height: CGFloat { model.isExpanded ? Self.expandedHeight : model.compactHeight }
+    private var width: CGFloat { model.presentationWidth }
+    private var height: CGFloat { model.presentationHeight }
     private var accent: Color { .orange }
     private var motion: Animation? {
         reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 1)
@@ -23,6 +23,19 @@ struct IslandView: View {
             if model.isExpanded {
                 expandedContent
                     .transition(.opacity)
+            } else if let toast = model.toast {
+                HStack(spacing: 12) {
+                    Image(systemName: toast.symbol)
+                        .font(.system(size: 23, weight: .medium)).foregroundStyle(accent)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(toast.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                        Text(toast.subtitle).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 22)
+                .frame(height: 72)
+                .accessibilityElement(children: .combine)
             }
         }
         .frame(width: width, height: height, alignment: .top)
@@ -39,16 +52,20 @@ struct IslandView: View {
         .preferredColorScheme(.dark)
         .font(.system(size: 12))
         .animation(motion, value: model.isExpanded)
-        .onHover(perform: model.setHover)
+        .animation(motion, value: model.toast)
+        .opacity(model.isPresented ? 1 : 0)
+        .allowsHitTesting(model.isPresented)
+        .accessibilityHidden(!model.isPresented)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: model.isPresented)
         .dropDestination(for: URL.self) { urls, _ in
-            model.selectedTab = .shelf
             model.expand()
+            model.selectedTab = .shelf
             return model.shelf.add(urls: urls) > 0
         } isTargeted: { targeted in
             isDropTarget = targeted
             if targeted {
-                model.selectedTab = .shelf
                 model.expand()
+                model.selectedTab = .shelf
             }
         }
         .onExitCommand(perform: model.collapse)
@@ -102,14 +119,16 @@ struct IslandView: View {
             Image(systemName: model.recorder.isPaused ? "pause.fill" : "mic.fill")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.red)
-        } else if model.timer.isActive || model.timer.isComplete {
+        } else if model.timer.isActive || (model.timer.isComplete && model.isExpanded) {
             Image(systemName: model.timer.isComplete ? "checkmark.circle.fill" : "timer")
                 .font(.system(size: 16, weight: .semibold))
                 .foregroundStyle(model.timer.isComplete ? Color.green : accent)
-        } else if model.media.hasTrack {
+        } else if model.media.isPlaying {
             Image(systemName: model.media.isPlaying ? "waveform" : "pause.fill")
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(.mint)
+        } else if model.audio.isMicrophoneInUse {
+            Image(systemName: "mic.fill").foregroundStyle(.orange)
         } else {
             Image(systemName: "circle.hexagongrid.fill")
                 .font(.system(size: 15, weight: .medium))
@@ -128,8 +147,13 @@ struct IslandView: View {
                 .font(.system(size: 12, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundStyle(accent)
-        } else if model.timer.isComplete {
+        } else if model.timer.isComplete && model.isExpanded {
             Text("Done").font(.system(size: 11, weight: .semibold)).foregroundStyle(.green)
+        } else if model.media.isPlaying {
+            Image(systemName: "waveform")
+                .font(.system(size: 16, weight: .medium)).foregroundStyle(.mint)
+        } else if model.audio.isMicrophoneInUse {
+            Text("Mic").font(.system(size: 11, weight: .medium)).foregroundStyle(.orange)
         } else if let percent = model.battery.percent {
             HStack(spacing: 3) {
                 if model.battery.isCharging { Image(systemName: "bolt.fill").font(.system(size: 8)) }
@@ -146,8 +170,9 @@ struct IslandView: View {
     private var compactDescription: String {
         if model.recorder.isActive { return "Voice recording, \(model.recorder.formattedElapsed)" }
         if model.timer.isActive { return "Timer, \(model.timer.formattedRemaining) remaining" }
-        if model.timer.isComplete { return "Timer complete" }
-        if model.media.hasTrack { return "\(model.media.title), \(model.media.artist)" }
+        if model.timer.isComplete && model.isExpanded { return "Timer complete" }
+        if model.media.isPlaying { return "\(model.media.title), \(model.media.artist)" }
+        if model.audio.isMicrophoneInUse { return "Microphone in use" }
         return model.battery.statusText
     }
 
@@ -266,8 +291,10 @@ struct IslandView: View {
                     }
                     .disabled(!model.media.canControl)
                     .opacity(model.media.canControl ? 1 : 0.4)
-                    if !model.media.enabled {
-                        Button("Enable controls", action: model.media.enable)
+                    if !model.media.enabled || model.media.needsAuthorization {
+                        Button(model.media.enabled ? "Allow controls" : "Enable controls") {
+                            if model.media.enabled { model.media.requestAccess() } else { model.media.enable() }
+                        }
                             .buttonStyle(IslandPillButtonStyle(tint: .white))
                             .help("Allow playback controls for Apple Music and Spotify")
                     }
@@ -282,19 +309,21 @@ struct IslandView: View {
                     .font(.system(size: 27, weight: .light))
                     .foregroundStyle(.mint)
                     .accessibilityHidden(true)
-                Text(model.media.enabled ? "Your music, within reach" : "Bring your music up here")
+                Text(model.media.needsAuthorization ? "Connect your music once" : "Your music, within reach")
                     .font(.system(size: 16, weight: .semibold))
-                Text(model.media.error ?? "Play something in Apple Music or Spotify.")
+                Text(model.media.error ?? (model.media.needsAuthorization ? "Allow access to pick up what’s already playing." : "Play in Apple Music or Spotify. It appears here automatically."))
                     .font(.system(size: 12))
                     .foregroundStyle(.white.opacity(0.6))
                     .multilineTextAlignment(.center)
                     .lineLimit(3)
-                Button(model.media.enabled ? "Refresh players" : "Connect music") {
-                    if model.media.enabled { model.media.refresh() } else { model.media.enable() }
+                Button(model.media.needsAuthorization ? "Allow music access" : model.media.enabled ? "Refresh players" : "Enable music") {
+                    if model.media.needsAuthorization { model.media.requestAccess() }
+                    else if model.media.enabled { model.media.refresh() }
+                    else { model.media.enable() }
                 }
                 .buttonStyle(IslandPillButtonStyle(tint: .white))
                 .padding(.top, 2)
-                if !model.media.enabled {
+                if model.media.needsAuthorization {
                     Text("macOS may ask to allow playback controls.")
                         .font(.system(size: 10))
                         .foregroundStyle(.white.opacity(0.45))

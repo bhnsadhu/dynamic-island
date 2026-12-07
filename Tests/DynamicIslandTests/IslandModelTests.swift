@@ -1,11 +1,17 @@
+import Foundation
 import Testing
 @testable import DynamicIsland
 
 @MainActor
 struct IslandModelTests {
-    @Test func passiveExpansionDoesNotRequestKeyboardFocus() {
-        let model = IslandModel()
-        defer { stop(model) }
+    @Test func passiveExpansionDoesNotRequestKeyboardFocus() throws {
+        let suiteName = "DynamicIslandTests.Focus.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let model = IslandModel(preferences: Preferences(defaults: defaults))
+        defer {
+            stop(model)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
         var focusRequests = 0
         model.onExpand = { focusRequests += 1 }
 
@@ -19,18 +25,22 @@ struct IslandModelTests {
         #expect(focusRequests == 1)
     }
 
-    @Test func repeatedPassiveAlertsReturnToCollapsedState() async throws {
-        let model = IslandModel()
-        defer { stop(model) }
-        // Tests use the test host's defaults and never write app preferences.
-        try #require(model.preferences.showActivityAlerts)
+    @Test func repeatedPassiveAlertsExpireWithoutExpandingOrTakingFocus() async throws {
+        let suiteName = "DynamicIslandTests.Alerts.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let model = IslandModel(preferences: Preferences(defaults: defaults))
+        defer {
+            stop(model)
+            defaults.removePersistentDomain(forName: suiteName)
+        }
         var focusRequests = 0
         model.onExpand = { focusRequests += 1 }
         let first = IslandToast(title: "Volume", subtitle: "50%", symbol: "speaker.wave.2.fill")
         let second = IslandToast(title: "Power connected", subtitle: "Charging", symbol: "bolt.fill")
 
         model.showToast(first)
-        #expect(model.isExpanded)
+        #expect(!model.isExpanded)
+        #expect(model.isPresented)
         try await Task.sleep(for: .milliseconds(100))
         model.showToast(second)
         #expect(model.toast == second)
@@ -39,6 +49,7 @@ struct IslandModelTests {
         try await Task.sleep(for: .milliseconds(3_300))
         #expect(model.toast == nil)
         #expect(!model.isExpanded)
+        #expect(model.isPresented == model.hasActivity)
         #expect(focusRequests == 0)
     }
 

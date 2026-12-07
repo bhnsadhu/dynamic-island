@@ -1,76 +1,114 @@
 import AppKit
+import CoreServices
 import Observation
 
-/// Music and Spotify publish track changes without an Automation permission prompt.
-/// Scripting is used only after the user enables playback controls.
+/// Player notifications supply changes automatically. Startup reads use existing
+/// Automation authorization; only requestAccess() can request a new grant.
 @MainActor @Observable
 final class MediaController {
-    private(set) var enabled = false
+    private(set) var enabled: Bool
     private(set) var title = "Nothing playing"
     private(set) var artist = "Play something in Music or Spotify"
     private(set) var isPlaying = false
     private(set) var sourceName = "Music"
     private(set) var isBusy = false
+    private(set) var needsAuthorization = false
     var error: String?
 
     var hasTrack: Bool { !trackTitle.isEmpty }
-    var canControl: Bool { enabled && selectedPlayer != nil && !isBusy }
+    var canControl: Bool {
+        enabled && selectedPlayer.map { authorizedPlayers.contains($0) } == true && !isBusy
+    }
 
-    @ObservationIgnored private var trackTitle = ""
-    @ObservationIgnored private var selectedPlayer: Player?
+    @ObservationIgnored private let defaults: UserDefaults
+    private var trackTitle = ""
+    private var selectedPlayer: Player?
+    private var authorizedPlayers: Set<Player> = []
     @ObservationIgnored private var snapshots: [Player: TrackSnapshot] = [:]
     @ObservationIgnored private var operation: Task<Void, Never>?
+    @ObservationIgnored private var scheduledRefresh: Task<Void, Never>?
     @ObservationIgnored private var generation = 0
+    @ObservationIgnored private var refreshPending = false
+    @ObservationIgnored private var isStopped = false
     @ObservationIgnored private var distributedObservers: [NSObjectProtocol] = []
     @ObservationIgnored private var workspaceObservers: [NSObjectProtocol] = []
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        enabled = defaults.object(forKey: "musicIntegrationEnabled") as? Bool ?? true
         for player in Player.allCases {
-            let token = DistributedNotificationCenter.default().addObserver(
-                forName: Notification.Name(player.notificationName), object: nil, queue: .main
-            ) { [weak self] notification in
-                let payload = NotificationSnapshot(notification.userInfo)
-                Task { @MainActor [weak self] in self?.receive(payload, from: player) }
+            for name in player.notificationNames {
+                let token = DistributedNotificationCenter.default().addObserver(
+                    forName: Notification.Name(name), object: nil, queue: .main
+                ) { [weak self] notification in
+                    let payload = NotificationSnapshot(notification.userInfo)
+                    Task { @MainActor [weak self] in self?.receive(payload, from: player) }
+                }
+                distributedObservers.append(token)
             }
-            distributedObservers.append(token)
         }
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-            let token = NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            let token = NSWorkspace.shared.notificationCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
+                let bundleID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+                guard let bundleID, Player(rawValue: bundleID) != nil else { return }
                 Task { @MainActor [weak self] in self?.runningApplicationsChanged() }
             }
             workspaceObservers.append(token)
         }
+        let wake = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.scheduleRefresh() }
+        }
+        workspaceObservers.append(wake)
+        let activation = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] notification in
+            let bundleID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+            guard bundleID == Bundle.main.bundleIdentifier else { return }
+            Task { @MainActor [weak self] in self?.refresh() }
+        }
+        workspaceObservers.append(activation)
+        refresh()
     }
 
+    /// Explicit interaction permits the system's one-time Automation prompt.
     func enable() {
+        guard !isStopped else { return }
         enabled = true
-        error = nil
-        refresh()
+        defaults.set(true, forKey: "musicIntegrationEnabled")
+        requestAccess()
+    }
+
+    func requestAccess() {
+        guard enabled, !isStopped, !isBusy else { return }
+        let running = Player.allCases.filter { $0.isRunning }
+        guard !running.isEmpty else {
+            error = "Open Apple Music or Spotify, then allow controls. New tracks appear automatically."
+            return
+        }
+        refreshPlayers(selectedPlayer.map { [$0] } ?? running, allowPrompt: true)
     }
 
     func disable() {
         enabled = false
-        generation += 1
-        operation?.cancel()
-        operation = nil
-        isBusy = false
-        error = nil
+        defaults.set(false, forKey: "musicIntegrationEnabled")
+        cancelOperation()
+        authorizedPlayers.removeAll()
+        needsAuthorization = false
+        snapshots.removeAll()
+        clear()
     }
 
+    /// Safe to call from startup, wake, and app lifecycle events: never prompts.
     func refresh() {
-        guard enabled, !isBusy else { return }
+        guard enabled, !isStopped else { return }
+        guard !isBusy else { refreshPending = true; return }
         let running = Player.allCases.filter { $0.isRunning }
-        guard !running.isEmpty else { clear(); return }
-        run { [weak self] in
-            guard let self else { return }
-            for player in running {
-                let output = try await ScriptJob.execute(player.snapshotScript)
-                guard !Task.isCancelled else { return }
-                let snapshot = try JSONDecoder().decode(TrackSnapshot.self, from: Data(output.utf8))
-                snapshots[player] = snapshot
-            }
-            selectTrack()
+        guard !running.isEmpty else {
+            authorizedPlayers.removeAll()
+            needsAuthorization = false
+            snapshots.removeAll()
+            clear()
+            return
         }
+        refreshPlayers(running, allowPrompt: false)
     }
 
     func playPause() { command("playpause") }
@@ -87,11 +125,46 @@ final class MediaController {
     }
 
     func stop() {
-        disable()
+        isStopped = true
+        cancelOperation()
         distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
         workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         distributedObservers.removeAll()
         workspaceObservers.removeAll()
+    }
+
+    private func refreshPlayers(_ players: [Player], allowPrompt: Bool) {
+        run { [weak self] in
+            guard let self else { return }
+            var failures: [String] = []
+            for player in players {
+                guard !Task.isCancelled else { return }
+                guard player.isRunning else { continue }
+                let permission = await Self.authorizationStatus(for: player.rawValue)
+                guard !Task.isCancelled else { return }
+                if permission == noErr { authorizedPlayers.insert(player) }
+                else { authorizedPlayers.remove(player) }
+                guard permission == noErr || allowPrompt else { continue }
+                do {
+                    let output = try await ScriptJob.execute(player.snapshotScript)
+                    guard !Task.isCancelled else { return }
+                    snapshots[player] = try JSONDecoder().decode(TrackSnapshot.self, from: Data(output.utf8))
+                    authorizedPlayers.insert(player)
+                } catch is CancellationError { return }
+                catch {
+                    authorizedPlayers.remove(player)
+                    failures.append((error as? ScriptJob.Failure)?.message ?? "Could not read \(player.displayName). Try refreshing.")
+                }
+            }
+            selectTrack()
+            updateAuthorizationState()
+            if let failure = failures.first { error = failure }
+        }
+    }
+
+    @concurrent private nonisolated static func authorizationStatus(for bundleID: String) async -> OSStatus {
+        let target = NSAppleEventDescriptor(bundleIdentifier: bundleID)
+        return AEDeterminePermissionToAutomateTarget(target.aeDesc, typeWildCard, typeWildCard, false)
     }
 
     private func command(_ command: String) {
@@ -122,18 +195,36 @@ final class MediaController {
             guard let self, generation == currentGeneration else { return }
             isBusy = false
             operation = nil
+            if refreshPending {
+                refreshPending = false
+                refresh()
+            }
         }
     }
 
+    private func cancelOperation() {
+        generation += 1
+        operation?.cancel()
+        scheduledRefresh?.cancel()
+        operation = nil
+        scheduledRefresh = nil
+        refreshPending = false
+        isBusy = false
+        error = nil
+    }
+
     private func receive(_ notification: NotificationSnapshot, from player: Player) {
-        guard player.isRunning else { return }
+        guard enabled, !isStopped, player.isRunning else { return }
         snapshots[player] = TrackSnapshot(title: notification.title, artist: notification.artist, playing: notification.playing)
+        error = nil
         selectTrack(preferred: notification.playing ? player : nil)
+        updateAuthorizationState()
     }
 
     private func selectTrack(preferred: Player? = nil) {
         let running = Player.allCases.filter { $0.isRunning }
         snapshots = snapshots.filter { running.contains($0.key) }
+        authorizedPlayers = authorizedPlayers.filter { running.contains($0) }
         let selected = preferred.flatMap { snapshots[$0]?.title.isEmpty == false ? $0 : nil }
             ?? running.first { snapshots[$0]?.playing == true }
             ?? selectedPlayer.flatMap { snapshots[$0]?.title.isEmpty == false ? $0 : nil }
@@ -147,9 +238,30 @@ final class MediaController {
         sourceName = selected.displayName
     }
 
+    private func updateAuthorizationState() {
+        let running = Player.allCases.filter { $0.isRunning }
+        if let selectedPlayer {
+            needsAuthorization = enabled && !authorizedPlayers.contains(selectedPlayer)
+        } else {
+            needsAuthorization = enabled && running.contains { !authorizedPlayers.contains($0) }
+        }
+    }
+
     private func runningApplicationsChanged() {
+        guard !isStopped else { return }
         selectTrack()
-        if enabled { refresh() }
+        updateAuthorizationState()
+        scheduleRefresh()
+    }
+
+    private func scheduleRefresh() {
+        guard enabled, !isStopped else { return }
+        scheduledRefresh?.cancel()
+        scheduledRefresh = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(350))
+            guard !Task.isCancelled else { return }
+            self?.refresh()
+        }
     }
 
     private func clear() {
@@ -166,7 +278,9 @@ final class MediaController {
         case spotify = "com.spotify.client"
 
         var displayName: String { self == .music ? "Apple Music" : "Spotify" }
-        var notificationName: String { self == .music ? "com.apple.Music.playerInfo" : "com.spotify.client.PlaybackStateChanged" }
+        var notificationNames: [String] {
+            self == .music ? ["com.apple.Music.playerInfo", "com.apple.iTunes.playerInfo"] : ["com.spotify.client.PlaybackStateChanged"]
+        }
         var isRunning: Bool { !NSRunningApplication.runningApplications(withBundleIdentifier: rawValue).isEmpty }
         var snapshotScript: String {
             """

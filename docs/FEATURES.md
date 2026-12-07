@@ -6,8 +6,9 @@ Dynamic Island is a native Mac activity overlay. It uses activity from this Mac;
 
 | Experience | What this app does | Boundary |
 | --- | --- | --- |
-| Compact and expanded activities | Fits around a MacBook notch or floats at the top of another display. Hover, click, or press Control–Option–Space to open it; pin it to keep it open. | Uses one selected display. The shortcut falls back to the menu bar if another app has registered it. |
-| Now Playing | Shows title, artist, playback state, and previous/play/pause/next controls for Apple Music and Spotify. | Metadata depends on the players' notifications. Connect music to read the initial state and enable controls; macOS may request Automation permission. Browser players and other media apps are not integrated. |
+| Compact and expanded activities | Invisible when idle. Hover at the top center to open it; ongoing playback, timers, recording, or input activity show a compact indicator. | Uses one selected display. The physical camera notch remains visible. |
+| On/off controls | Open the app from Applications for a power button, or use its menu bar item. The choice survives relaunch. | Off hides visual activity, including hover and alerts. Existing timers and recordings continue. |
+| Now Playing | Automatically follows the Mac’s active Now Playing source, including browser media such as YouTube and Spotify web. Shows metadata, available artwork, and transport controls. | Sites must publish playback to macOS. The bundled MediaRemote adapter uses a private interface that can change with OS updates. Unsupported player commands report an explanation. Music/Spotify notifications and explicitly authorized Automation provide a fallback. |
 | Timer | Runs one focus countdown with 5-, 15-, 25-, and 45-minute presets, pause/resume, reset, a compact countdown, and optional completion sound. | Uses its own timer, not the macOS Clock app. The deadline remains correct across sleep; the timer does not survive quitting the app. |
 | Battery and charging | Shows the Mac's internal battery percentage and charging state, with power-change and low-battery alerts. | External displays and desktop Macs do not supply an internal battery. Accessory and iPhone battery levels are not monitored. |
 | Audio output | Controls output volume and mute, and shows output-device and volume-change alerts. | Some HDMI, USB, or external devices require their own volume controls. The app does not replace or suppress macOS's volume display. |
@@ -32,8 +33,10 @@ Dynamic Island is a native Mac activity overlay. It uses activity from this Mac;
 
 ## Permissions and storage
 
-Playback Automation permission is requested only after enabling music controls. Microphone permission is requested only when starting a voice memo. The menu bar, timer, battery status, file shelf, volume controls, and audio-input activity monitor do not request Accessibility or Screen Recording permission.
+The system Now Playing feed requires no browser extension or Automation prompt. Desktop-player Automation permission is requested only from an explicit Allow access action; background permission checks do not prompt. Microphone permission is requested only when starting a voice memo. The menu bar, timer, battery status, file shelf, volume controls, and audio-input activity monitor do not request Accessibility or Screen Recording permission.
 
-Display choice, hover behavior, activity alerts, timer sound, and the latest recording path are stored locally in UserDefaults. Launch at login uses macOS Login Items and may need approval in System Settings. Music controls are enabled per app session. There is no server, account, or telemetry service in this implementation.
+Display choice, hover behavior, activity alerts, timer sound, and the latest recording path are stored locally in UserDefaults. Launch at login uses macOS Login Items and may need approval in System Settings. The automatic music preference persists between app sessions. There is no server, account, or telemetry service in this implementation.
 
 Implementation: [services](../Sources/DynamicIsland/Services), [overlay and settings](../Sources/DynamicIsland/Views), [window and activity coordination](../Sources/DynamicIsland/App).
+
+The interaction rules and research sources are documented in [Activity behavior](INTERACTION.md).
